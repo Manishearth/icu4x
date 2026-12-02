@@ -149,8 +149,40 @@ pub struct SimpleId<'a> {
 
 /// A group of conversion rules packed into a single UTF-8 string.
 ///
-/// Source patterns and replacers use inlined private-use characters that refer to
-/// elements of the [`VarTable`] for special matchers (variables, `UnicodeSets`, ...).
+/// Each packed rule stores four UTF-8 strings: `ante`, `key`, `post`, and `replacer`.
+/// Source patterns and replacers use inlined Plane-15 private-use characters that refer to
+/// elements of [`VarTable`] for special matchers such as variables and `UnicodeSets`.
+///
+/// # Architecture
+///
+/// Transliteration scans the rules in a group sequentially and never indexes individual rules
+/// at random. Packing an entire rule group into a single `#[repr(transparent)]` `VarULE`
+/// wrapper over `str` removes both per-rule `VarZeroSlice` offset tables and per-rule
+/// `MultiFieldsULE` field offsets, avoids `unsafe`, and lets `str`'s `VarULE`
+/// implementation validate UTF-8 once during deserialization.
+///
+/// # Wire Format
+///
+/// An empty rule group is stored as `""`. A non-empty group concatenates encoded rules
+/// back-to-back, starting each rule with a 1-byte ASCII header `hdr` in `0x00..=0x7F`:
+///
+/// - Compact form, `hdr < 0x7F`: used when `ante` and `post` are empty, `key.len() < 8`,
+///   `replacer.len() < 16`, and `(key.len() << 4) | replacer.len() < 0x7F`. Bits 6..4 hold
+///   `key.len()`, bits 3..0 hold `replacer.len()`, and the UTF-8 bytes of `key` and
+///   `replacer` follow directly. A rule with `key.len() == 7` and `replacer.len() == 15`
+///   falls back to the general form so it does not collide with `0x7F`.
+/// - General form, `hdr == 0x7F`: four little-endian base-64 ASCII varints follow `0x7F` to
+///   encode the byte lengths of `ante`, `key`, `post`, and `replacer`, followed directly by
+///   the UTF-8 bytes of each field.
+/// - Base-64 ASCII varint: `push_len` and `read_len` encode 6 bits per ASCII byte so the
+///   packed buffer stays valid UTF-8. Continuation bytes set bit 6 in `0x40..=0x7F`, and the
+///   final byte clears bit 6 in `0x00..=0x3F`.
+///
+/// # Decoding
+///
+/// `RulesULE::iter` slices each field with `str::split_at_checked` and stops iteration early
+/// without panicking on any non-ASCII header byte, malformed varint, or out-of-bounds or
+/// non-boundary field length.
 #[make_varule(RulesULE)]
 #[zerovec::skip_derive(Ord)]
 #[zerovec::derive(Debug)]
@@ -281,6 +313,7 @@ impl RulesULE {
         self.0.is_empty()
     }
 
+    /// Decodes conversion rules sequentially using the packed format documented on [`Rules`].
     pub(crate) fn iter(&self) -> impl Iterator<Item = RawRule<'_>> {
         iter_rules(&self.0)
     }
